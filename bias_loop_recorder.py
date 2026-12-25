@@ -12,6 +12,7 @@ letting you audition or promote any take with a single click.
 """
 import argparse
 import datetime
+from dataclasses import replace as dc_replace
 import json
 import os
 import re
@@ -36,6 +37,27 @@ os.environ.pop("LD_PRELOAD", None)
 SR = 48000
 CHUNK_FRAMES = 2048  # ~42.7 ms at 48 kHz
 DEFAULT_SONG_DIR = Path.home() / "Documents/BIAS-FX2/playalong/pneuma"
+SONGS_DIR = Path.home() / "Documents/BIAS-FX2/songs"
+
+_GUIDE_DIR = Path(os.environ.get("BIAS_SCENE_GUIDE_DIR", "/home/mito/Projects/bias-scene-guide"))
+if _GUIDE_DIR.is_dir() and str(_GUIDE_DIR) not in sys.path:
+    sys.path.insert(0, str(_GUIDE_DIR))
+try:
+    import gp_parser
+    import tab_store
+    from tab_view import TabCanvas
+    _HAS_TAB_VIEW = True
+except ImportError:
+    gp_parser = None
+    tab_store = None
+    TabCanvas = None
+    _HAS_TAB_VIEW = False
+
+
+def slice_slots_for_window(slots: list, start_s: float, end_s: float) -> list:
+    """Return timed PlaybackSlots overlapping [start_s, end_s], reindexed from 0."""
+    picked = [s for s in slots if s.end_time > start_s + 0.05 and s.start_time < end_s - 0.05]
+    return [dc_replace(s, slot_idx=i) for i, s in enumerate(picked)]
 
 
 def find_scarlett_mic1_port() -> str:
@@ -263,11 +285,14 @@ def discover_scenes(song_dir: Path) -> list[dict]:
             default_entry_s = float(metro_cfg[key].get("default_entry_s", entry_s))
             default_bpm = float(metro_cfg[key].get("default_bpm", bpm))
             count_beats = int(metro_cfg[key].get("count_in_beats", 4))
+            raw_ss = metro_cfg[key].get("song_start_s")
+            song_start_s = round(float(raw_ss), 3) if raw_ss is not None else None
         else:
             arr = load_wav_stereo_f32(wav)
             entry_s, bpm = detect_entry_and_bpm(arr)
             default_entry_s, default_bpm = entry_s, bpm
             count_beats = 4
+            song_start_s = None
 
         riff_dur = max(0.5, dur - entry_s)
         scenes.append({
@@ -282,6 +307,7 @@ def discover_scenes(song_dir: Path) -> list[dict]:
             "default_entry_s": round(default_entry_s, 3),
             "default_bpm": round(default_bpm, 1),
             "count_in_beats": count_beats,
+            "song_start_s": song_start_s,
         })
     return scenes
 
@@ -1166,6 +1192,16 @@ window {
     border: 1px solid #2b3140;
     border-radius: 7px;
 }
+.tab-scroll {
+    border: 1px solid #2b3140;
+    border-radius: 7px;
+    background-color: #161616;
+}
+.tab-dd button {
+    font-size: 11px;
+    padding: 3px 8px;
+    min-height: 0;
+}
 """
 
 
@@ -1179,6 +1215,13 @@ class LoopRecorderWindow(Gtk.ApplicationWindow):
         self.store = ManifestStore(song_dir, self.scenes)
         self.current_idx = 0
         self.prep_cache: dict[str, dict] = {}
+        self._tab_score = None
+        self._tab_slots = []
+        self._tab_part_idx = 0
+        self._tab_loaded_sig = None
+        self._tab_collapsed = False
+        self._updating_tab_dd = False
+        self._load_song_tab()
 
         self.player = PreviewPlayer(on_done=self._on_preview_done)
         self.engine = LoopRecorderEngine(
@@ -1191,7 +1234,13 @@ class LoopRecorderWindow(Gtk.ApplicationWindow):
             },
         )
 
-        self.set_default_size(640, 640)
+        has_timed_tab = self._tab_score is not None and any(
+            s.get("song_start_s") is not None for s in self.scenes
+        )
+        if has_timed_tab:
+            self.set_default_size(760, 840)
+        else:
+            self.set_default_size(640, 640)
         self.connect("close-request", self._on_close)
 
         # Smooth 30fps playhead animation state
@@ -1345,6 +1394,53 @@ class LoopRecorderWindow(Gtk.ApplicationWindow):
 
         root.append(tr_card)
 
+        # Optional per-scene tablature card (reusing TabCanvas from bias-scene-guide)
+        self.tab_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        self.tab_card.add_css_class("card")
+        self.tab_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.tab_hdr_lbl = Gtk.Label(label="Tab", xalign=0)
+        self.tab_hdr_lbl.add_css_class("sub-lbl")
+        self.tab_hdr_lbl.set_hexpand(True)
+        self.tab_hdr.append(self.tab_hdr_lbl)
+
+        self.tab_part_dd = None
+        self.tab_toggle_btn = None
+        self.tab_scroll = None
+        self.tab_canvas = None
+        if _HAS_TAB_VIEW and self._tab_score is not None:
+            part_labels = []
+            for p in self._tab_score.parts:
+                tun = gp_parser.format_tuning_short(p.tuning_labels) if p.is_fretted and p.tuning_labels else ""
+                part_labels.append(f"{p.name} ({tun})" if tun else p.name)
+            self.tab_part_dd = Gtk.DropDown.new_from_strings(part_labels)
+            self.tab_part_dd.add_css_class("tab-dd")
+            self._updating_tab_dd = True
+            self.tab_part_dd.set_selected(self._tab_part_idx)
+            self._updating_tab_dd = False
+            self.tab_part_dd.connect("notify::selected", self._on_tab_part_changed)
+            self.tab_hdr.append(self.tab_part_dd)
+
+            self.tab_toggle_btn = Gtk.Button(label="Hide")
+            self.tab_toggle_btn.add_css_class("small-btn")
+            self.tab_toggle_btn.connect("clicked", self._on_tab_toggle_clicked)
+            self.tab_hdr.append(self.tab_toggle_btn)
+
+            self.tab_card.append(self.tab_hdr)
+
+            self.tab_scroll = Gtk.ScrolledWindow()
+            self.tab_scroll.add_css_class("tab-scroll")
+            self.tab_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+            self.tab_scroll.set_min_content_height(190)
+            self.tab_scroll.set_max_content_height(265)
+            self.tab_scroll.set_propagate_natural_height(True)
+            self.tab_canvas = TabCanvas(on_seek=None)
+            self.tab_canvas.attach_scroll_window(self.tab_scroll)
+            self.tab_canvas.set_auto_follow(True)
+            self.tab_scroll.set_child(self.tab_canvas)
+            self.tab_card.append(self.tab_scroll)
+        self.tab_card.set_visible(False)
+        root.append(self.tab_card)
+
         # Takes list card
         tk_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         tk_card.add_css_class("card")
@@ -1373,17 +1469,125 @@ class LoopRecorderWindow(Gtk.ApplicationWindow):
         self.engine.backing_volume = v / 100.0
         self.vol_val_lbl.set_text(f"{v}%")
 
+    def _load_song_tab(self):
+        if not _HAS_TAB_VIEW:
+            return
+        songs_file = SONGS_DIR / "songs.json"
+        if not songs_file.exists():
+            return
+        try:
+            cfg = json.loads(songs_file.read_bytes())
+            tabs_cfg = tab_store.get_song_tabs_cfg(cfg, self.song_dir.name)
+            rel_file = tabs_cfg.get("file") or ""
+            if not rel_file:
+                return
+            tab_path = SONGS_DIR / rel_file
+            if not tab_path.is_file():
+                return
+            score = gp_parser.parse_tab_file(tab_path)
+            if not score.parts:
+                return
+            slots = gp_parser.build_playback_slots(score)
+            slots = gp_parser.compute_slot_timings(
+                slots,
+                sync_anchors=tabs_cfg.get("sync_anchors") or (),
+                offset=float(tabs_cfg.get("offset") or 0.0),
+            )
+            default_part = tabs_cfg.get("default_part")
+            if default_part is not None and 0 <= int(default_part) < len(score.parts):
+                p_idx = int(default_part)
+            else:
+                bass_idx = next(
+                    (
+                        i for i, p in enumerate(score.parts)
+                        if p.is_fretted and ("bass" in p.name.lower() or p.string_count == 4)
+                    ),
+                    0,
+                )
+                p_idx = bass_idx
+            self._tab_score = score
+            self._tab_slots = slots
+            self._tab_part_idx = p_idx
+        except Exception as e:
+            print(f"Warning: could not load tab for {self.song_dir.name}: {e}", file=sys.stderr)
+            self._tab_score = None
+            self._tab_slots = []
+
+    def _on_tab_part_changed(self, dd, _pspec):
+        if self._updating_tab_dd or self._tab_score is None:
+            return
+        idx = int(dd.get_selected())
+        if 0 <= idx < len(self._tab_score.parts) and idx != self._tab_part_idx:
+            self._tab_part_idx = idx
+            self._tab_loaded_sig = None
+            self._refresh_tab_for_scene()
+
+    def _on_tab_toggle_clicked(self, _btn):
+        if self.tab_scroll is None or self.tab_toggle_btn is None:
+            return
+        self._tab_collapsed = not self._tab_collapsed
+        self.tab_scroll.set_visible(not self._tab_collapsed)
+        self.tab_toggle_btn.set_label("Show" if self._tab_collapsed else "Hide")
+
+    def _tab_loop_range(self, scene: dict) -> tuple[float, float] | None:
+        ss = scene.get("song_start_s")
+        if ss is None:
+            return None
+        return (float(ss) + float(scene["entry_s"]), float(ss) + float(scene["duration"]))
+
+    def _reset_tab_idle(self):
+        if self.tab_canvas is None or self._tab_score is None:
+            return
+        scene = self._current_scene()
+        ss = scene.get("song_start_s")
+        if ss is None:
+            return
+        entry_song_t = float(ss) + float(scene["entry_s"])
+        self.tab_canvas.set_state(entry_song_t, self._tab_loop_range(scene))
+
+    def _refresh_tab_for_scene(self):
+        if self.tab_canvas is None or self._tab_score is None or not self._tab_slots:
+            self.tab_card.set_visible(False)
+            return
+        scene = self._current_scene()
+        ss = scene.get("song_start_s")
+        if ss is None:
+            self.tab_card.set_visible(False)
+            return
+        self.tab_card.set_visible(True)
+        part = self._tab_score.parts[self._tab_part_idx]
+        sig = (scene["key"], self._tab_part_idx)
+        if self._tab_loaded_sig != sig:
+            self._tab_loaded_sig = sig
+            start_s = float(ss)
+            end_s = start_s + float(scene["duration"])
+            clipped = slice_slots_for_window(self._tab_slots, start_s, end_s)
+            self.tab_canvas.set_data(part, clipped, unroll=True)
+            self.tab_canvas.set_auto_follow(True)
+            tun = gp_parser.format_tuning_short(part.tuning_labels) if part.is_fretted and part.tuning_labels else ""
+            tun_txt = f" ({tun})" if tun else ""
+            if clipped:
+                bar_txt = f"Bars {clipped[0].bar_number}–{clipped[-1].bar_number}"
+            else:
+                bar_txt = "No bars in range"
+            self.tab_hdr_lbl.set_text(f"Tab — {part.name}{tun_txt} · {bar_txt}")
+        if self._anim_mode == "idle":
+            self._reset_tab_idle()
+
     def _save_metronome_json(self):
         metro_path = self.song_dir / "metronome.json"
         cfg = {}
         for s in self.scenes:
-            cfg[s["key"]] = {
+            rec = {
                 "entry_s": round(float(s["entry_s"]), 3),
                 "bpm": round(float(s["bpm"]), 1),
                 "default_entry_s": round(float(s.get("default_entry_s", s["entry_s"])), 3),
                 "default_bpm": round(float(s.get("default_bpm", s["bpm"])), 1),
                 "count_in_beats": int(s.get("count_in_beats", 4)),
             }
+            if s.get("song_start_s") is not None:
+                rec["song_start_s"] = round(float(s["song_start_s"]), 3)
+            cfg[s["key"]] = rec
         tmp = metro_path.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(cfg, indent=2) + "\n")
         os.replace(tmp, metro_path)
@@ -1474,6 +1678,13 @@ class LoopRecorderWindow(Gtk.ApplicationWindow):
             riff_elapsed = max(0.0, pos - self._anim_entry_s)
             riff_dur = max(0.01, self._anim_total_s - self._anim_entry_s)
             self.time_lbl.set_text(f"take {self._fmt_t(riff_elapsed)} / {self._fmt_t(riff_dur)}")
+        if self.tab_canvas is not None and self._tab_score is not None:
+            scene = self._current_scene()
+            ss = scene.get("song_start_s")
+            if ss is not None:
+                prep = self._get_prep(scene)
+                song_pos = float(ss) + (pos - float(prep["prefix_s"]))
+                self.tab_canvas.set_state(song_pos, self._tab_loop_range(scene))
         return True
 
     def _on_preview_backing(self, _btn):
@@ -1485,6 +1696,7 @@ class LoopRecorderWindow(Gtk.ApplicationWindow):
             self.player.stop()
             self._anim_mode = "idle"
             self.waveform.set_playhead(0.0, "idle")
+            self._reset_tab_idle()
             self._refresh_takes_list()
             return
         prep = self._get_prep(scene)
@@ -1579,6 +1791,7 @@ class LoopRecorderWindow(Gtk.ApplicationWindow):
         self.waveform.set_drag_enabled(True)
         self._anim_mode = "idle"
         self.waveform.set_playhead(0.0, "idle")
+        self._reset_tab_idle()
         self.meter_bar.set_fraction(0.0)
         self.meter_bar.remove_css_class("meter-hot")
         self.meter_bar.remove_css_class("meter-clip")
@@ -1602,6 +1815,7 @@ class LoopRecorderWindow(Gtk.ApplicationWindow):
             self.player.stop()
             self._anim_mode = "idle"
             self.waveform.set_playhead(0.0, "idle")
+            self._reset_tab_idle()
             self._refresh_takes_list()
             return
         try:
@@ -1636,6 +1850,7 @@ class LoopRecorderWindow(Gtk.ApplicationWindow):
         if not self.engine.is_running and self.player.playing_id is None:
             self._anim_mode = "idle"
             self.waveform.set_playhead(0.0, "idle")
+            self._reset_tab_idle()
             prep = self._get_prep(self._current_scene())
             self.time_lbl.set_text(f"00:00.0 / {self._fmt_t(prep['total_s'])}")
         self._refresh_takes_list()
@@ -1687,6 +1902,7 @@ class LoopRecorderWindow(Gtk.ApplicationWindow):
             if self.player.playing_id is None:
                 self._anim_mode = "idle"
                 self.waveform.set_playhead(0.0, "idle")
+            self._refresh_tab_for_scene()
         self._refresh_takes_list()
 
     def _refresh_takes_list(self):
