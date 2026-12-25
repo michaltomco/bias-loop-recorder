@@ -1,0 +1,6 @@
+__pycache__/
+*.py[cod]
+.venv/
+*.wav
+*.f32
+.DS_Store
